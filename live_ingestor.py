@@ -55,12 +55,7 @@ def parse_ghs_amount(raw: str) -> float:
 
 
 def stable_contract_id(entity: str, vendor: str, award_date: str, title: str, row_hrefs: list[str]) -> str:
-    """Extract a real GHANEPS ID from row links, or compute a stable deterministic hash ID."""
-    for href in row_hrefs:
-        m = re.search(r"(?:resourceId|tenderId|id|caId|contractId)=([A-Za-z0-9_-]{3,})", href)
-        if m:
-            return f"GH-{m.group(1)}"
-    # Deterministic fingerprint: independent of table row order!
+    """Combine official GHANEPS tender ID (if present) with an award-level hash so multi-award tenders never collide."""
     norm = "|".join(
         [
             entity.strip().lower(),
@@ -69,6 +64,11 @@ def stable_contract_id(entity: str, vendor: str, award_date: str, title: str, ro
             title.strip().lower(),
         ]
     )
+    short_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:6].upper()
+    for href in row_hrefs:
+        m = re.search(r"(?:resourceId|tenderId|id|caId|contractId)=([A-Za-z0-9_-]{3,})", href)
+        if m:
+            return f"GH-{m.group(1)}-{short_hash}"
     digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:10].upper()
     return f"GH-{digest}"
 
