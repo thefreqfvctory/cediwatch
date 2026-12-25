@@ -1,0 +1,41 @@
+name: CediWatch Daily Ingest & Public Hash Anchor
+
+on:
+  schedule:
+    # Runs daily at 06:00 UTC (06:00 GMT in Ghana)
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ingest-and-anchor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trigger live GHANEPS ingest on public server
+        env:
+          CEDIWATCH_PUBLIC_URL: ${{ secrets.CEDIWATCH_PUBLIC_URL }}
+          ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY }}
+        run: |
+          curl -sf -X POST \
+            -H "X-API-Key: $ADMIN_API_KEY" \
+            "$CEDIWATCH_PUBLIC_URL/api/ingest/live" | tee ingest_result.json
+
+      - name: Snapshot public SHA-256 chain anchor
+        env:
+          CEDIWATCH_PUBLIC_URL: ${{ secrets.CEDIWATCH_PUBLIC_URL }}
+        run: |
+          mkdir -p anchors
+          curl -sf "$CEDIWATCH_PUBLIC_URL/api/ledger/anchor" -o anchors/latest_anchor.json
+          cat anchors/latest_anchor.json
+
+      - name: Commit immutable anchor timestamp to Git history
+        run: |
+          git config user.name "cediwatch-anchor-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add anchors/latest_anchor.json
+          git diff --cached --quiet || git commit -m "anchor: update SHA-256 tip hash $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git push
