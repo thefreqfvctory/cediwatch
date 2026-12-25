@@ -1,0 +1,10 @@
+# Replace with your real public domain (e.g. cediwatch.org) pointing to this server's IP.
+# Caddy automatically provisions and renews free Let's Encrypt HTTPS certificates.
+{$CEDIWATCH_DOMAIN:localhost} {
+    encode gzip
+    reverse_proxy cediwatch:8080
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        -Server
+    }
+}

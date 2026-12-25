@@ -1,0 +1,29 @@
+services:
+  cediwatch:
+    build: .
+    container_name: cediwatch-web
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - cediwatch_data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: cediwatch-caddy
+    restart: unless-stopped
+    depends_on:
+      - cediwatch
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  cediwatch_data:
+  caddy_data:
+  caddy_config:

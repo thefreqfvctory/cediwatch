@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: cediwatch
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    envVars:
+      - key: CEDIWATCH_DB_PATH
+        value: /data/cediwatch.db
+      - key: ADMIN_API_KEY
+        generateValue: true
+      - key: RATE_LIMIT_RPM
+        value: "120"
+      - key: ALLOWED_ORIGIN
+        value: "*"
+    disk:
+      name: cediwatch-db
+      mountPath: /data
+      sizeGB: 5
+
+  - type: cron
+    name: cediwatch-daily-ingest
+    runtime: python
+    schedule: "0 6 * * *"
+    buildCommand: ""
+    startCommand: >
+      curl -sf -X POST -H "X-API-Key: $ADMIN_API_KEY"
+      "$CEDIWATCH_PUBLIC_URL/api/ingest/live"
+    envVars:
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: CEDIWATCH_PUBLIC_URL
+        sync: false
