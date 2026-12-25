@@ -1,0 +1,9 @@
+{
+  "is_valid": true,
+  "total_blocks": 1,
+  "tip_hash": "1e21b81e2d70e1f8a393c40b794e39b883e976442ce9f93fbaa5867f136f85cd",
+  "checked_at_utc": "2026-12-25T12:31:15.864586+00:00",
+  "error_block_index": null,
+  "error_reason": null,
+  "service": "CediWatch Public Evidence Vault"
+}
