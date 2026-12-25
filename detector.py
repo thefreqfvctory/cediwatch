@@ -1,17 +1,17 @@
 """CediWatch Automated Forensic Auditing Engine (detector.py).
 
-Runs statistical anomaly and fraud-detection rules over normalized Ghanaian
+Runs statistical anomaly and risk-indicator rules over normalized Ghanaian
 public procurement contract awards:
 1. Price Inflation       — compares unit prices against national medians (MAD/ratio).
-2. Contract Splitting    — catches clustered awards to the same vendor within days
-                           that individually sit below a tender approval threshold
-                           but collectively exceed it.
-3. Sole-Source Monopolies — flags entities where a single vendor captures an
-                           abnormal share of non-competitive / single-source spend.
-
-Default approval thresholds reflect Ghana's Public Procurement Authority (PPA)
-updated ceilings (e.g., GH¢800,000 review threshold for goods announced Nov 2026).
-All thresholds are configurable for institutional or historical audits.
+2. Contract Splitting    — catches clustered awards to the same vendor within N days
+                           individually below a PPA approval ceiling but collectively
+                           exceeding it (e.g., GH¢800,000 for goods).
+3. Sole-Source Monopolies — flags vendors capturing an abnormal share of
+                           non-competitive / single-source spend at an entity.
+4. Rapid Repeat Awards   — spots consecutive awards (same entity + same vendor
+                           within 48 hours, or identical-amount bursts) even when
+                           below approval thresholds, so journalists can check for
+                           separate lots vs. duplicate entries.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ SOLE_SOURCE_LABELS = {
 
 @dataclass
 class AuditAlert:
-    rule: str                  # PRICE_INFLATION | CONTRACT_SPLITTING | SOLE_SOURCE_MONOPOLY
+    rule: str                  # PRICE_INFLATION | CONTRACT_SPLITTING | SOLE_SOURCE_MONOPOLY | RAPID_REPEAT_AWARD
     severity: str              # CRITICAL | HIGH | MEDIUM
     entity: str
     vendor: str
@@ -56,14 +56,30 @@ class AuditAlert:
         return asdict(self)
 
 
-def _parse_date(date_str: str) -> Optional[datetime]:
-    """Parse ISO or common procurement date strings safely."""
+def _parse_datetime(date_str: str) -> Optional[datetime]:
+    """Parse GHANEPS timestamps (including YYYY/MM/DD HH:MM:SS) and ISO dates."""
     if not date_str:
         return None
-    cleaned = date_str.strip()[:10]
-    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+    raw = date_str.strip()
+    for fmt in (
+        "%Y/%m/%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%d/%m/%Y %H:%M:%S",
+        "%Y/%m/%d",
+        "%Y-%m-%d",
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+    ):
         try:
-            return datetime.strptime(cleaned, fmt)
+            return datetime.strptime(raw[: len(fmt) + 2].strip(), fmt)
+        except ValueError:
+            continue
+    # Fallback to first 10 chars (date only)
+    date_only = raw[:10]
+    for fmt in ("%Y/%m/%d", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(date_only, fmt)
         except ValueError:
             continue
     return None
@@ -99,6 +115,7 @@ class ForensicDetector:
         price_ratio_threshold: float = 1.6,
         modified_z_threshold: float = 3.5,
         split_window_days: int = 14,
+        rapid_repeat_hours: float = 48.0,
         sole_source_share_threshold: float = 0.40,
         sole_source_min_awards: int = 2,
     ) -> None:
@@ -108,16 +125,17 @@ class ForensicDetector:
         self.price_ratio_threshold = price_ratio_threshold
         self.modified_z_threshold = modified_z_threshold
         self.split_window_days = split_window_days
+        self.rapid_repeat_hours = rapid_repeat_hours
         self.sole_source_share_threshold = sole_source_share_threshold
         self.sole_source_min_awards = sole_source_min_awards
 
     def audit(self, contracts: Iterable[dict[str, Any]]) -> list[AuditAlert]:
-        """Run all three forensic rules and return severity-sorted alerts."""
         records = list(contracts)
         alerts: list[AuditAlert] = []
         alerts.extend(self.detect_price_inflation(records))
         alerts.extend(self.detect_contract_splitting(records))
         alerts.extend(self.detect_sole_source_monopolies(records))
+        alerts.extend(self.detect_rapid_repeat_awards(records))
 
         severity_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2}
         alerts.sort(
@@ -125,10 +143,7 @@ class ForensicDetector:
         )
         return alerts
 
-    def detect_price_inflation(
-        self, contracts: list[dict[str, Any]]
-    ) -> list[AuditAlert]:
-        """Flag unit prices far above the national median for the same item key."""
+    def detect_price_inflation(self, contracts: list[dict[str, Any]]) -> list[AuditAlert]:
         by_item: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for c in contracts:
             item_key = (c.get("item_category") or "").strip().lower()
@@ -145,13 +160,12 @@ class ForensicDetector:
         alerts: list[AuditAlert] = []
         for item_key, group in by_item.items():
             if len(group) < 3:
-                continue  # Need a baseline across >=3 awards to compute national median
+                continue
             prices = [g["_unit_price"] for g in group]
             median_price = statistics.median(prices)
             if median_price <= 0:
                 continue
-            abs_devs = [abs(p - median_price) for p in prices]
-            mad = statistics.median(abs_devs)
+            mad = statistics.median([abs(p - median_price) for p in prices])
 
             for c in group:
                 up = c["_unit_price"]
@@ -161,9 +175,7 @@ class ForensicDetector:
                     mad > 0 and mod_z >= self.modified_z_threshold and ratio > 1.25
                 ):
                     pct_above = (ratio - 1.0) * 100.0
-                    est_overpay = max(
-                        0.0, (up - median_price) * float(c.get("quantity") or 1)
-                    )
+                    est_overpay = max(0.0, (up - median_price) * float(c.get("quantity") or 1))
                     alerts.append(
                         AuditAlert(
                             rule="PRICE_INFLATION",
@@ -177,9 +189,7 @@ class ForensicDetector:
                                 f"vs. national median GH¢{median_price:,.2f} "
                                 f"(+{pct_above:.0f}%, est. GH¢{est_overpay:,.0f} excess)."
                             ),
-                            evidence_hashes=(
-                                [str(c["evidence_hash"])] if c.get("evidence_hash") else []
-                            ),
+                            evidence_hashes=[str(c["evidence_hash"])] if c.get("evidence_hash") else [],
                             contract_ids=[str(c.get("contract_id", ""))],
                             metrics={
                                 "unit_price_ghs": round(up, 2),
@@ -194,15 +204,10 @@ class ForensicDetector:
                     )
         return alerts
 
-    def detect_contract_splitting(
-        self, contracts: list[dict[str, Any]]
-    ) -> list[AuditAlert]:
-        """Catch clustered sub-threshold awards to the same vendor within N days."""
-        grouped: dict[tuple[str, str, str], list[tuple[datetime, dict[str, Any]]]] = (
-            defaultdict(list)
-        )
+    def detect_contract_splitting(self, contracts: list[dict[str, Any]]) -> list[AuditAlert]:
+        grouped: dict[tuple[str, str, str], list[tuple[datetime, dict[str, Any]]]] = defaultdict(list)
         for c in contracts:
-            dt = _parse_date(str(c.get("award_date", "")))
+            dt = _parse_datetime(str(c.get("award_date", "")))
             if dt is None:
                 continue
             entity = str(c.get("entity", "")).strip()
@@ -210,7 +215,6 @@ class ForensicDetector:
             norm_cat = _normalize_category(str(c.get("procurement_type", "goods")))
             amount = float(c.get("amount_ghs") or 0)
             threshold = self.thresholds_ghs[norm_cat]
-            # Only consider awards individually below the approval ceiling
             if entity and vendor and 0 < amount < threshold:
                 grouped[(entity, vendor, norm_cat)].append((dt, c))
 
@@ -221,7 +225,6 @@ class ForensicDetector:
             items.sort(key=lambda x: x[0])
             threshold = self.thresholds_ghs[norm_cat]
 
-            # Sliding window to capture dense bursts without double-reporting
             visited_ids: set[str] = set()
             for i in range(len(items)):
                 start_dt = items[i][0]
@@ -236,10 +239,8 @@ class ForensicDetector:
                 ids = [str(r.get("contract_id", "")) for r in window_records]
                 if total > threshold and not all(cid in visited_ids for cid in ids):
                     visited_ids.update(ids)
-                    span_days = (
-                        max(_parse_date(str(r.get("award_date", ""))) for r in window_records)
-                        - start_dt
-                    ).days
+                    end_dt = max(_parse_datetime(str(r.get("award_date", ""))) for r in window_records)
+                    span_days = (end_dt - start_dt).days
                     ratio = total / threshold
                     alerts.append(
                         AuditAlert(
@@ -255,13 +256,7 @@ class ForensicDetector:
                                 f"GH¢{threshold:,.0f} but totaling GH¢{total:,.2f} "
                                 f"({ratio:.2f}x the approval threshold)."
                             ),
-                            evidence_hashes=sorted(
-                                {
-                                    str(r["evidence_hash"])
-                                    for r in window_records
-                                    if r.get("evidence_hash")
-                                }
-                            ),
+                            evidence_hashes=sorted({str(r["evidence_hash"]) for r in window_records if r.get("evidence_hash")}),
                             contract_ids=ids,
                             metrics={
                                 "contract_count": len(window_records),
@@ -276,15 +271,81 @@ class ForensicDetector:
                     )
         return alerts
 
-    def detect_sole_source_monopolies(
-        self, contracts: list[dict[str, Any]]
-    ) -> list[AuditAlert]:
-        """Flag vendors capturing an abnormal share of an entity's sole-source spend."""
+    def detect_rapid_repeat_awards(self, contracts: list[dict[str, Any]]) -> list[AuditAlert]:
+        """Flag 2+ awards to the same vendor at the same entity within 48 hours (even below threshold)."""
+        grouped: dict[tuple[str, str], list[tuple[datetime, dict[str, Any]]]] = defaultdict(list)
+        for c in contracts:
+            dt = _parse_datetime(str(c.get("award_date", "")))
+            entity = str(c.get("entity", "")).strip()
+            vendor = str(c.get("vendor", "")).strip()
+            amount = float(c.get("amount_ghs") or 0)
+            if dt and entity and vendor and amount > 0:
+                grouped[(entity, vendor)].append((dt, c))
+
+        alerts: list[AuditAlert] = []
+        for (entity, vendor), items in grouped.items():
+            if len(items) < 2:
+                continue
+            items.sort(key=lambda x: x[0])
+            visited_ids: set[str] = set()
+            for i in range(len(items)):
+                start_dt = items[i][0]
+                cluster = [
+                    (dt, rec)
+                    for dt, rec in items[i:]
+                    if (dt - start_dt).total_seconds() <= self.rapid_repeat_hours * 3600
+                ]
+                if len(cluster) < 2:
+                    continue
+                ids = [str(r.get("contract_id", "")) for _, r in cluster]
+                if all(cid in visited_ids for cid in ids):
+                    continue
+                visited_ids.update(ids)
+                end_dt = cluster[-1][0]
+                span_sec = int((end_dt - start_dt).total_seconds())
+                amounts = [round(float(r.get("amount_ghs") or 0), 2) for _, r in cluster]
+                total = sum(amounts)
+                identical = len(set(amounts)) == 1
+                span_label = (
+                    f"{span_sec} second(s)"
+                    if span_sec < 120
+                    else (
+                        f"{span_sec // 60} minute(s)"
+                        if span_sec < 7200
+                        else f"{span_sec / 3600:.1f} hour(s)"
+                    )
+                )
+                extra = " with identical contract amounts" if identical else ""
+                alerts.append(
+                    AuditAlert(
+                        rule="RAPID_REPEAT_AWARD",
+                        severity="MEDIUM",
+                        entity=entity,
+                        vendor=vendor,
+                        region=str(cluster[0][1].get("region", "Unknown")),
+                        amount_ghs=round(total, 2),
+                        summary=(
+                            f"{len(cluster)} consecutive awards recorded within {span_label}{extra}, "
+                            f"totaling GH¢{total:,.2f}. Verify whether these are distinct lots "
+                            f"or duplicate portal entries."
+                        ),
+                        evidence_hashes=sorted({str(r["evidence_hash"]) for _, r in cluster if r.get("evidence_hash")}),
+                        contract_ids=ids,
+                        metrics={
+                            "award_count": len(cluster),
+                            "span_seconds": span_sec,
+                            "identical_amounts": identical,
+                            "individual_amounts_ghs": amounts,
+                        },
+                        detected_date=start_dt.strftime("%Y-%m-%d"),
+                    )
+                )
+        return alerts
+
+    def detect_sole_source_monopolies(self, contracts: list[dict[str, Any]]) -> list[AuditAlert]:
         entity_total_spend: dict[str, float] = defaultdict(float)
         entity_sole_spend: dict[str, float] = defaultdict(float)
-        vendor_sole_records: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(
-            list
-        )
+        vendor_sole_records: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         entity_region: dict[str, str] = {}
 
         for c in contracts:
@@ -326,9 +387,7 @@ class ForensicDetector:
                             f"{len(recs)} non-competitive awards totaling "
                             f"GH¢{vendor_sole_total:,.2f}."
                         ),
-                        evidence_hashes=sorted(
-                            {str(r["evidence_hash"]) for r in recs if r.get("evidence_hash")}
-                        ),
+                        evidence_hashes=sorted({str(r["evidence_hash"]) for r in recs if r.get("evidence_hash")}),
                         contract_ids=[str(r.get("contract_id", "")) for r in recs],
                         metrics={
                             "sole_source_award_count": len(recs),
