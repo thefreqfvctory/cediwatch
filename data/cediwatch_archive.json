@@ -1,0 +1,14 @@
+{
+  "version": "cediwatch-archive-v1",
+  "exported_at_utc": "2027-01-01T17:03:15Z",
+  "contracts": [],
+  "revisions": [],
+  "ledger": {
+    "is_valid": true,
+    "total_blocks": 2,
+    "tip_hash": "6721eabd599c01efef4bbaed2d682e73e74c55e457bf4f135adccf24d1e8892d",
+    "checked_at_utc": "2027-01-01T17:03:15.541948+00:00",
+    "error_block_index": null,
+    "error_reason": null
+  }
+}
