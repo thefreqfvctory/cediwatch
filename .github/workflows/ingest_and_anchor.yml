@@ -23,13 +23,14 @@ jobs:
             -H "X-API-Key: $ADMIN_API_KEY" \
             "$CEDIWATCH_PUBLIC_URL/api/ingest/live" | tee ingest_result.json
 
-      - name: Save permanent archive and SHA-256 anchor to GitHub
-        env:
-          CEDIWATCH_PUBLIC_URL: ${{ secrets.CEDIWATCH_PUBLIC_URL }}
-        run: |
-          mkdir -p anchors data
-          curl -sf "$CEDIWATCH_PUBLIC_URL/api/ledger/anchor" -o anchors/latest_anchor.json
-          curl -sf "$CEDIWATCH_PUBLIC_URL/api/export/archive" -o data/cediwatch_archive.json
+      - name: Save permanent archive and SHA-256 anchor to GitHub (never overwrite with empty)
+     env:
+       CEDIWATCH_PUBLIC_URL: ${{ secrets.CEDIWATCH_PUBLIC_URL }}
+     run: |
+       mkdir -p anchors data
+       curl -sf "$CEDIWATCH_PUBLIC_URL/api/ledger/anchor" -o anchors/latest_anchor.json
+       curl -sf "$CEDIWATCH_PUBLIC_URL/api/export/archive" -o /tmp/new_archive.json
+       python3 -c "import json, shutil; d=json.load(open('/tmp/new_archive.json')); shutil.copy('/tmp/new_archive.json', 'data/cediwatch_archive.json') if len(d.get('contracts', [])) > 0 else print('Skipping empty archive overwrite')"
 
       - name: Commit permanent archive & anchor to Git history
         run: |
