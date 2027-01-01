@@ -2,7 +2,6 @@ name: CediWatch Daily Ingest & Public Hash Anchor
 
 on:
   schedule:
-    # Runs daily at 06:00 UTC (06:00 GMT in Ghana)
     - cron: "0 6 * * *"
   workflow_dispatch:
 
@@ -24,18 +23,18 @@ jobs:
             -H "X-API-Key: $ADMIN_API_KEY" \
             "$CEDIWATCH_PUBLIC_URL/api/ingest/live" | tee ingest_result.json
 
-      - name: Snapshot public SHA-256 chain anchor
+      - name: Save permanent archive and SHA-256 anchor to GitHub
         env:
           CEDIWATCH_PUBLIC_URL: ${{ secrets.CEDIWATCH_PUBLIC_URL }}
         run: |
-          mkdir -p anchors
+          mkdir -p anchors data
           curl -sf "$CEDIWATCH_PUBLIC_URL/api/ledger/anchor" -o anchors/latest_anchor.json
-          cat anchors/latest_anchor.json
+          curl -sf "$CEDIWATCH_PUBLIC_URL/api/export/archive" -o data/cediwatch_archive.json
 
-      - name: Commit immutable anchor timestamp to Git history
+      - name: Commit permanent archive & anchor to Git history
         run: |
           git config user.name "cediwatch-anchor-bot"
           git config user.email "actions@users.noreply.github.com"
-          git add anchors/latest_anchor.json
-          git diff --cached --quiet || git commit -m "anchor: update SHA-256 tip hash $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git add anchors/latest_anchor.json data/cediwatch_archive.json
+          git diff --cached --quiet || git commit -m "archive: save contracts & SHA-256 tip hash $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           git push
