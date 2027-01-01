@@ -24,6 +24,7 @@ import os
 import threading
 import time
 import urllib.parse
+import urllib.request
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -309,6 +310,18 @@ def make_handler(db_path: Path, admin_api_key: str = "", allowed_origin: str = "
                 )
                 return
 
+            if parsed.path == "/api/export/archive":
+                all_contracts = store.list_contracts(limit=5000)
+                archive_payload = {
+                    "version": "cediwatch-archive-v1",
+                    "exported_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "contracts": all_contracts,
+                    "revisions": store.list_revisions(limit=1000),
+                    "ledger": ledger.verify_chain().to_dict(),
+                }
+                self._send_json(archive_payload)
+                return
+
             if parsed.path == "/api/export/csv":
                 query = (qs.get("q") or [""])[0]
                 contracts = store.list_contracts(query=query, limit=5000)
@@ -434,6 +447,39 @@ def main() -> None:
     if args.demo:
         res = LiveIngestor(db_path).seed_sample_data()
         print(f"Seeded {res['records_ingested']} DEMO contracts -> block #{res['ledger_block_index']}")
+
+    # Zero-cost permanent persistence: when free ephemeral /tmp DB starts empty,
+    # restore from GitHub archive URL (if set) or pull live from GHANEPS immediately.
+    def _bootstrap_if_empty() -> None:
+        store = ContractStore(db_path)
+        if store.list_contracts(limit=1):
+            return
+        archive_url = os.environ.get("ARCHIVE_RESTORE_URL", "").strip()
+        if archive_url:
+            try:
+                req = urllib.request.Request(archive_url, headers={"User-Agent": "CediWatch-Bootstrap/1.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw = resp.read()
+                data = json.loads(raw.decode("utf-8"))
+                contracts = data.get("contracts") or []
+                if contracts:
+                    res = store.upsert_contracts(
+                        records=contracts,
+                        source_url=archive_url,
+                        raw_payload=raw,
+                        record_type="github_archive_restore",
+                    )
+                    print(f"[Bootstrap] Restored {res['records_ingested']} contracts from GitHub archive.", flush=True)
+                    return
+            except Exception as exc:
+                print(f"[Bootstrap] Archive restore skipped ({exc}); trying live GHANEPS pull...", flush=True)
+        try:
+            res = LiveIngestor(db_path).ingest_from_ghaneps()
+            print(f"[Bootstrap] Auto-pulled {res['records_ingested']} live GHANEPS contracts on startup.", flush=True)
+        except Exception as exc:
+            print(f"[Bootstrap] Startup live pull failed ({exc}).", flush=True)
+
+    threading.Thread(target=_bootstrap_if_empty, daemon=True).start()
 
     if not admin_key:
         print("[WARN] ADMIN_API_KEY is not set; POST /api/ingest/* endpoints are locked (401).", flush=True)
